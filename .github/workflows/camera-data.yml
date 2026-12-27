@@ -1,0 +1,84 @@
+name: Refresh camera data
+
+on:
+  schedule:
+    # Mondays 04:17 KST
+    - cron: "17 19 * * 0"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/build_camera_data.py"
+      - ".github/workflows/camera-data.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: camera-data
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build dataset from data.go.kr
+        run: python3 scripts/build_camera_data.py out
+
+      - name: Publish to the camera-data-latest prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG=camera-data-latest
+          NEW_SHA=$(python3 -c "import json;print(json.load(open('out/cameras-manifest.json'))['csvSha256'])")
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p cameras-manifest.json -O prev-manifest.json 2>/dev/null; then
+              OLD_SHA=$(python3 -c "import json;print(json.load(open('prev-manifest.json')).get('csvSha256',''))")
+              if [ "$OLD_SHA" = "$NEW_SHA" ]; then
+                echo "Dataset unchanged ($NEW_SHA); nothing to publish."
+                exit 0
+              fi
+            fi
+          fi
+          VERSION=$(python3 -c "import json;print(json.load(open('out/cameras-manifest.json'))['version'])")
+          python3 - <<'PY' > notes.md
+          import json
+          m = json.load(open("out/cameras-manifest.json"))
+          print(f"Camera dataset {m['version']} (built {m['updatedAt']})")
+          print()
+          print(f"- Total rows: {m['totalCount']}")
+          print(f"- National fixed/signal/section rows: {m['fixedCount']} (section rows: {m['sectionRowCount']}, of which expressway: {m['expresswaySectionRowCount']})")
+          print(f"- Mobile-booth (이동식) rows: {m['mobileCount']}")
+          for k, v in m["countsBySource"].items():
+              print(f"  - {k}: {v}")
+          print()
+          print("This is a prerelease so that releases/latest keeps pointing at the newest Tecam APK.")
+          PY
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/national-cameras.csvgz out/cameras-manifest.json --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease --latest=false --title "Camera data (latest)" --notes-file notes.md
+          else
+            gh release create "$TAG" out/national-cameras.csvgz out/cameras-manifest.json --repo "$GITHUB_REPOSITORY" \
+              --prerelease --latest=false --target "$GITHUB_SHA" --title "Camera data (latest)" --notes-file notes.md
+          fi
+          echo "Published camera dataset $VERSION"
+
+      - name: Verify releases/latest is still the APK release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          LATEST=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          echo "releases/latest = $LATEST"
+          case "$LATEST" in
+            v*) ;;
+            *) echo "::error::releases/latest is $LATEST, expected an APK release"; exit 1 ;;
+          esac
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.assets[].name' | grep -qx "tecam.apk"
