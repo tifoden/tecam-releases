@@ -14,6 +14,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -52,12 +53,62 @@ NATIONAL_CODES = {
     "관리기관명": "INSTITUTION_NM", "관리기관전화번호": "PHONE_NUMBER", "데이터기준일자": "REFERENCE_DATE",
 }
 
+OSM_SOURCE = "openstreetmap"
+OSM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "osm-enrichment.csv")
+PREVIOUS_URL = "https://github.com/tifoden/tecam-releases/releases/download/camera-data-latest/national-cameras.csvgz"
+OSM_ATTRIBUTION = ("© OpenStreetMap contributors. OpenStreetMap data is available under the "
+                   "Open Database License (ODbL): https://www.openstreetmap.org/copyright")
+
+
+def metres(a, b):
+    x = (b[1] - a[1]) * math.cos(math.radians(a[0])) * 111_195
+    return math.hypot(x, (b[0] - a[0]) * 111_195)
+
+
+def coords(row):
+    lat, lon = to_float(row.get("위도")), to_float(row.get("경도"))
+    return (lat, lon) if lat is not None and lon is not None else None
+
+
+def previous_rows():
+    """Rows of the dataset that is published now, or None when it cannot be read."""
+    try:
+        raw = fetch(PREVIOUS_URL, tries=4)
+        text = gzip.decompress(raw).decode("utf-8")
+        return list(csv.DictReader(io.StringIO(text)))
+    except Exception as e:
+        log(f"previous dataset unavailable: {e}")
+        return None
+
+
+def osm_enrichment(rows):
+    """OpenStreetMap speed cameras that the public datasets do not have.
+
+    Kept in scripts/osm-enrichment.csv so a weekly rebuild never drops them. A row is left out
+    once an official camera appears within 60 m of it.
+    """
+    if not os.path.exists(OSM_FILE):
+        raise RuntimeError(f"missing {OSM_FILE}; refusing to publish without the OpenStreetMap enrichment")
+    with open(OSM_FILE, encoding="utf-8") as f:
+        extra = list(csv.DictReader(f))
+    official = [c for c in (coords(r) for r in rows) if c]
+    kept = []
+    for r in extra:
+        at = coords(r)
+        if at is None:
+            continue
+        if any(abs(at[0] - o[0]) < 0.002 and abs(at[1] - o[1]) < 0.002 and metres(at, o) < 60 for o in official):
+            continue
+        kept.append({c: r.get(c, "") for c in SEED_COLUMNS + EXTRA_COLUMNS})
+    return kept, len(extra)
+
 
 def log(*a):
     print(*a, file=sys.stderr, flush=True)
 
 
 def fetch(url, data=None, tries=6):
+    """GET/POST with retries and exponential backoff (2s, 4s, 8s, ... capped at 60s)."""
     last = None
     for i in range(tries):
         try:
@@ -67,8 +118,11 @@ def fetch(url, data=None, tries=6):
                 return r.read()
         except Exception as e:  # data.go.kr drops connections intermittently
             last = e
-            log(f"retry {i + 1} {url[:90]}: {e}")
-            time.sleep(2 + 2 * i)
+            if i + 1 == tries:
+                break
+            delay = min(60, 2 ** (i + 1))
+            log(f"retry {i + 1}/{tries} in {delay}s {url[:90]}: {e}")
+            time.sleep(delay)
     raise RuntimeError(f"failed to fetch {url}: {last}")
 
 
@@ -271,7 +325,29 @@ def main():
 
     failed = [k for k, v in sources.items() if v["status"] != "ok"]
     if failed:
-        raise RuntimeError(f"sources failed, refusing to publish a partial dataset: {failed}")
+        # Keep the last good rows of a source that failed, instead of dropping them or the whole refresh.
+        prev = previous_rows()
+        if prev is None:
+            raise RuntimeError(f"sources failed and the last good dataset could not be read: {failed}")
+        for key in failed:
+            kept = [r for r in prev if r.get("데이터출처") == key]
+            if not kept:
+                raise RuntimeError(f"source {key} failed and the last good dataset has none of its rows")
+            rows.extend({c: r.get(c, "") for c in SEED_COLUMNS + EXTRA_COLUMNS} for r in kept)
+            mobile_total += len(kept)
+            sources[key].update({"rows": len(kept), "status": "kept-last-good", "error": sources[key]["status"]})
+            log(f"{key}: kept {len(kept)} rows from the last good dataset")
+
+    osm_rows, osm_total = osm_enrichment(rows)
+    rows.extend(osm_rows)
+    sources[OSM_SOURCE] = {
+        "name": "OpenStreetMap speed cameras (highway=speed_camera)",
+        "rows": len(osm_rows),
+        "enrichmentRows": osm_total,
+        "license": "ODbL",
+        "attribution": OSM_ATTRIBUTION,
+        "status": "ok",
+    }
 
     buf = io.StringIO()
     w = csv.DictWriter(buf, fieldnames=SEED_COLUMNS + EXTRA_COLUMNS, lineterminator="\n")
@@ -301,6 +377,7 @@ def main():
         "columns": SEED_COLUMNS + EXTRA_COLUMNS,
         "format": "gzip CSV (UTF-8). First 16 columns are identical to the bundled 전국무인교통단속카메라표준데이터 seed; "
                   "카메라구분 is 고정 or 이동식; 데이터출처 names the source dataset.",
+        "attribution": OSM_ATTRIBUTION,
         "downloadUrl": "https://github.com/tifoden/tecam-releases/releases/download/camera-data-latest/national-cameras.csvgz",
         "manifestUrl": "https://github.com/tifoden/tecam-releases/releases/download/camera-data-latest/cameras-manifest.json",
     }
